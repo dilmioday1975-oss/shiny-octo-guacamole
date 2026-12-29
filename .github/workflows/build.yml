@@ -1,0 +1,119 @@
+name: Build DILBEIN
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    outputs:
+      has_dashboard: ${{ steps.prepare.outputs.has_dashboard }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Works with an uploaded .zip or with extracted files.
+      - name: Prepare project
+        id: prepare
+        run: |
+          set -e
+          src="$GITHUB_WORKSPACE"
+          zip_file=$(ls *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$zip_file" ]; then
+            src="$RUNNER_TEMP/proj"
+            mkdir -p "$src"
+            unzip -q "$zip_file" -d "$src"
+          fi
+          settings=$(find "$src" -name settings.gradle.kts -not -path '*/__MACOSX/*' | head -n 1)
+          [ -n "$settings" ] || { echo "settings.gradle.kts not found"; exit 1; }
+          dir=$(dirname "$settings")
+          # google-services.json may be uploaded to the repository root.
+          if [ -f google-services.json ]; then cp google-services.json "$dir/app/"; fi
+          if grep -q "google-services" "$dir/app/build.gradle.kts" && [ ! -f "$dir/app/google-services.json" ]; then
+            echo "::warning::google-services.json is missing"
+          fi
+          # The admin app and the dashboard are built only if they exist.
+          if [ -f "$dir/admin/build.gradle.kts" ]; then echo "HAS_ADMIN=true" >> "$GITHUB_ENV"; fi
+          page=$(find "$src" -path '*/dashboard/index.html' -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -n "$page" ]; then echo "has_dashboard=true" >> "$GITHUB_OUTPUT"; fi
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DILBEIN-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload admin APK
+        if: env.HAS_ADMIN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DILBEIN-admin-apk
+          path: ${{ env.PROJECT_DIR }}/admin/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk DILBEIN.apk
+          files=(DILBEIN.apk)
+          if [ "$HAS_ADMIN" = "true" ]; then
+            cp "$PROJECT_DIR"/admin/build/outputs/apk/debug/*.apk DILBEIN-Admin.apk
+            files+=(DILBEIN-Admin.apk)
+          fi
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" "${files[@]}" \
+            --repo "${{ github.repository }}" \
+            --title "DILBEIN build ${{ github.run_number }}" \
+            --notes "Debug APK built from ${{ github.sha }}"
+
+  dashboard:
+    needs: android
+    if: needs.android.outputs.has_dashboard == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare dashboard
+        run: |
+          set -e
+          src="$GITHUB_WORKSPACE"
+          zip_file=$(ls *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$zip_file" ]; then
+            src="$RUNNER_TEMP/proj"
+            mkdir -p "$src"
+            unzip -q "$zip_file" -d "$src"
+          fi
+          page=$(find "$src" -path '*/dashboard/index.html' -not -path '*/__MACOSX/*' | head -n 1)
+          [ -n "$page" ] || { echo "dashboard not found"; exit 1; }
+          cp -r "$(dirname "$page")" "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deploy
+        uses: actions/deploy-pages@v4
